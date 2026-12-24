@@ -43,6 +43,37 @@ class GiftTask(NTEOneTimeTask, BaseNTETask):
     MODE_CAPTURE = "capture"
     MODE_RUN = "run"
 
+    # --- 羁遇待机 (曳尔沐详细页挂机) ---
+    CONF_BOND_IDLE = "羁遇待机"
+    BOND_IDLE_CHARACTER = "曳尔沐"
+    BOND_IDLE_NAME_TOKENS = ("曳尔沐", "尔沐")
+    BOND_IDLE_SECONDS = 18
+    # 16:9 全屏比例, 依据曳尔沐详细页截图标定。
+    BOND_DETAIL_TAB_RATIO = (0.702, 0.103)
+    BOND_GIFT_TAB_RATIO = (0.802, 0.124)
+    BOND_POPUP_CLOSE_RATIO = (0.500, 0.790)
+    BOND_NAME_BOX = (0.524, 0.148, 0.750, 0.222)
+    BOND_COUNTER_BOX = (0.589, 0.763, 0.720, 0.813)
+    BOND_SIDEBAR_BOX = (0.936, 0.146, 0.971, 0.205)
+    BOND_SLOT_X = 0.946
+    BOND_SLOT_YS = (0.177, 0.326, 0.472, 0.624, 0.772)
+    BOND_SCROLL_X = 0.947
+    BOND_SCROLL_Y = 0.500
+    BOND_SCROLL_STEP = -5
+    BOND_RESET_STEP = 40
+    BOND_SCROLL_STEPS = 75
+    # 前后不吃数字: 避免把好感度 1510/3500 误读成 1510/3 (赠送 N/3 是单个数字)。
+    BOND_COUNTER_RE = re.compile(r"(?<!\d)(\d)\s*/\s*3(?!\d)")
+
+    @classmethod
+    def setup_config(cls, instance, daily=False):
+        """注册羁遇待机开关; 日常任务与单独运行都会调用, 故始终暴露该选项。"""
+        instance.default_config[cls.CONF_BOND_IDLE] = False
+        instance.config_description[cls.CONF_BOND_IDLE] = (
+            f"赠礼前先找到{cls.BOND_IDLE_CHARACTER}的详细页待机 "
+            f"{cls.BOND_IDLE_SECONDS} 秒并关闭弹窗, 不消耗任何道具"
+        )
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.name = "羁遇赠礼"
@@ -54,6 +85,7 @@ class GiftTask(NTEOneTimeTask, BaseNTETask):
         self.capture_name = ""
         self.capture_blocked_slots: tuple[int, ...] = ()
         self.capture_error = ""
+        self.setup_config(self)
 
     def capture_profile(self, profile_id: str | None) -> None:
         self.mode = self.MODE_CAPTURE
@@ -127,9 +159,153 @@ class GiftTask(NTEOneTimeTask, BaseNTETask):
         )
         return not failures
 
+    # --- 羁遇待机实现 ---
+
+    def _maybe_run_bond_idle(self) -> None:
+        """勾选"羁遇待机"时, 赠礼前先完成曳尔沐详细页待机; 失败不影响赠礼。"""
+        if not getattr(self, "config", {}).get(self.CONF_BOND_IDLE, False):
+            return
+        try:
+            self.visit_bond_idle()
+        except TaskDisabledException:
+            raise
+        except Exception as error:
+            self.log_warning(
+                f"羁遇待机步骤失败, 继续原赠礼流程: {type(error).__name__}"
+            )
+            try:
+                self.ensure_main()
+            except Exception:
+                pass
+
+    def visit_bond_idle(self) -> None:
+        """进入羁遇面板找到曳尔沐, 详细页待机后关闭弹窗并回到赠礼页。"""
+        self._enter_bond_idle_panel()
+        if not self._find_bond_character():
+            self.log_info(
+                f"角色列表中未找到{self.BOND_IDLE_CHARACTER}, 跳过羁遇待机"
+            )
+            return
+        self.log_info(
+            f"找到{self.BOND_IDLE_CHARACTER}, "
+            f"详细页待机 {self.BOND_IDLE_SECONDS} 秒等待弹窗"
+        )
+        self.operate_click(*self.BOND_DETAIL_TAB_RATIO)
+        self.sleep(0.5)
+        self.sleep(self.BOND_IDLE_SECONDS)
+        self._close_bond_popup_and_return()
+
+    def _enter_bond_idle_panel(self) -> None:
+        """回主界面后经 ESC 菜单进入羁遇面板并切到赠礼页签。"""
+        self.ensure_main()
+        self.openESCpanel()
+        self.operate_click(*self.pos.panels.esc.gift)
+        if not self.wait_panel(Labels.bond_panel, time_out=8):
+            raise CannotFindException("bond panel not found")
+        self.sleep(1)
+        self.operate_click(*self.BOND_GIFT_TAB_RATIO)
+        self.sleep(1)
+
+    @classmethod
+    def name_matches_bond_character(cls, text: str | None) -> bool:
+        """判定资料页 OCR 文本是否指向曳尔沐; 去空白后子串匹配, 空文本为否。"""
+        compact = re.sub(r"\s+", "", text or "")
+        return any(token in compact for token in cls.BOND_IDLE_NAME_TOKENS)
+
+    def _read_bond_profile_name(self) -> str | None:
+        """OCR 当前资料页姓名框; OCR 失败或为空返回 None, 不抛异常。"""
+        try:
+            box = self.box_of_screen(*self.BOND_NAME_BOX, name="bond_idle_name")
+            results = self.ocr(box=box)
+        except Exception as error:
+            self.log_debug(f"bond idle name OCR failed: {type(error).__name__}")
+            return None
+        text = "".join(str(result.name) for result in results or []).strip()
+        return text or None
+
+    def _current_profile_is_bond(self) -> bool:
+        return self.name_matches_bond_character(self._read_bond_profile_name())
+
+    def _try_slot_for_bond(self, y: float) -> bool:
+        """点击侧边栏一个头像槽位并检查其资料页; 返回是否为曳尔沐。"""
+        self.operate_click(self.BOND_SLOT_X, y)
+        self.sleep(1)
+        return self._current_profile_is_bond()
+
+    def _scroll_bond_sidebar_to_top(self) -> None:
+        for _ in range(3):
+            self.operate(
+                lambda: self.scroll_relative(
+                    self.BOND_SCROLL_X, self.BOND_SCROLL_Y, self.BOND_RESET_STEP
+                ),
+                block=True,
+            )
+            self.sleep(0.25)
+
+    def _find_bond_character(self) -> bool:
+        """在羁遇角色列表中找到曳尔沐并停留在其资料页; 找不到返回 False。
+
+        先自上而下访问首屏 5 槽, 之后小步滚动复检末槽, 滚到列表尽头即止。
+        """
+        self._scroll_bond_sidebar_to_top()
+        for y in self.BOND_SLOT_YS:
+            if self._try_slot_for_bond(y):
+                return True
+        sidebar_box = self.box_of_screen(
+            *self.BOND_SIDEBAR_BOX, name="bond_idle_sidebar"
+        )
+        for _ in range(self.BOND_SCROLL_STEPS):
+            if self.scroll_and_is_end(
+                self.BOND_SCROLL_X,
+                self.BOND_SCROLL_Y,
+                self.BOND_SCROLL_STEP,
+                sidebar_box,
+                after_sleep=0.4,
+            ):
+                return False
+            if self._try_slot_for_bond(self.BOND_SLOT_YS[-1]):
+                return True
+        return False
+
+    def _read_bond_gift_counter(self) -> int | None:
+        """读取当前赠礼页 N/3 计数; 失败或不在赠礼页返回 None, 不抛异常。"""
+        try:
+            box = self.box_of_screen(
+                *self.BOND_COUNTER_BOX, name="bond_idle_counter"
+            )
+            results = self.ocr(box=box, match=self.BOND_COUNTER_RE)
+        except Exception as error:
+            self.log_debug(f"bond idle counter OCR failed: {type(error).__name__}")
+            return None
+        for result in results or []:
+            match = self.BOND_COUNTER_RE.search(str(result.name))
+            if match:
+                return max(0, int(match.group(1)))
+        return None
+
+    def _close_bond_popup_and_return(self) -> bool:
+        """待机结束后关闭弹窗并回到赠礼页; 返回是否确认回到赠礼页。
+
+        无弹窗时该关闭点击落在角色卡下部空白处, 为无效点击, 不产生副作用;
+        二次尝试同理。两次都读不到 N/3 计数则放弃, 由原赠礼流程自行恢复。
+        """
+        for attempt in range(2):
+            self.sleep(0.8 if attempt == 0 else 0.6)
+            self.operate_click(*self.BOND_POPUP_CLOSE_RATIO)
+            self.sleep(0.5)
+            self.operate_click(*self.BOND_GIFT_TAB_RATIO)
+            self.sleep(0.6)
+            if self._read_bond_gift_counter() is not None:
+                self.log_info("羁遇待机: 弹窗已关闭, 回到赠礼页")
+                return True
+        self.log_warning("羁遇待机: 未能确认回到赠礼页, 由原赠礼流程自行恢复")
+        return False
+
     def run_gifts(self) -> dict:
         profiles = self.manager.get_enabled_profiles()
         summary = {"success": 0, "skipped": [], "failed": []}
+
+        self._maybe_run_bond_idle()
 
         if not profiles:
             self.log_info("No enabled gift profile has selected gifts")
@@ -349,10 +525,11 @@ class GiftTask(NTEOneTimeTask, BaseNTETask):
                 return
             gift_box = self._find_gift_box(profile)
             if gift_box is None:
-                summary["failed"].append((
-                    f"{profile['display_name']}: 首屏没有已配置礼物",
-                    f"{profile['display_name']}: No gift on page 1",
-                ))
+                # 礼物需要用游戏货币购买, 用户未购买时首屏没有已配置礼物是预期状态,
+                # 应视为跳过而非失败, 避免让整套日常误判为失败并触发无谓重跑。
+                summary["skipped"].append(
+                    f"{profile['display_name']}: 首屏没有已配置礼物(未购买或不在首屏)"
+                )
                 self.screenshot("gift_not_found")
                 return
             if not self._give_once(gift_box, remaining):

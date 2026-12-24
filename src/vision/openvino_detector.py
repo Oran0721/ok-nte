@@ -31,6 +31,9 @@ class YOLO26OpenVINOAsyncDetector:
     _MAX_RETIRED_INFER_REQUESTS = 10
     _RETIRED_REQUEST_KEEP_SECONDS = 3.0
     _SYNC_WAIT_TIMEOUT = 1.5
+    # Consecutive sync timeouts tolerated before the detector disables itself.
+    # One hitch is transient; only a persistent run of them means it is broken.
+    _MAX_SYNC_TIMEOUT_STREAK = 5
 
     def __init__(
         self,
@@ -106,6 +109,7 @@ class YOLO26OpenVINOAsyncDetector:
         self.latency = 0.0  # 单次推理总耗时 (秒)
         self.job_id = 0
         self._force_next_submit = False
+        self._sync_timeout_streak = 0
         self.infer_request = self._create_infer_request()
 
     @property
@@ -486,10 +490,24 @@ class YOLO26OpenVINOAsyncDetector:
                 infer_request.set_callback(self._callback, user_data)
                 infer_request.start_async({0: input_tensor})
                 submitted = True
-            except Exception:
+            except Exception as e:
                 self._mark_request_job_finished(request_id)
                 if done_event is not None:
                     done_event.set()
+                if isinstance(e, RuntimeError) and "infer request was canceled" in str(e).lower():
+                    # A request canceled by an earlier sync timeout can no longer
+                    # accept a callback. Rotate to a fresh one and report "not
+                    # submitted" instead of letting the error kill the task.
+                    logger.warning(
+                        f"OpenVINO 检测器 {self.model_name} 复用了已取消的请求, 已更换新请求。"
+                        f" error={e}"
+                    )
+                    try:
+                        self._retire_request(infer_request, cancel=False)
+                    except Exception:
+                        logger.exception("retire canceled infer request failed")
+                    self.infer_request = self._create_infer_request()
+                    return self.latest_results, submitted
                 raise
 
         return self.latest_results, submitted
@@ -597,24 +615,48 @@ class YOLO26OpenVINOAsyncDetector:
                 retired_count = self._get_active_retired_count()
                 request_active = self._request_has_active_jobs(self.infer_request)
 
+            # Cancel the stalled request but keep the detector usable. A single
+            # timeout is usually a transient system hitch (e.g. the game loading
+            # or playing an ultimate); permanently disabling on the first one
+            # would turn that hitch into a whole failed task run.
+            with self._state_lock:
+                self.job_id += 1
+                if self._request_has_active_jobs(self.infer_request):
+                    self._retire_request(self.infer_request, cancel=True)
+                self.latest_results = None
+                self.latest_image = None
+                self._force_next_submit = False
+                self._sync_timeout_streak += 1
+                streak = self._sync_timeout_streak
+                # Replace canceled requests only while detection remains enabled.
+                if streak < self._MAX_SYNC_TIMEOUT_STREAK:
+                    self.infer_request = self._create_infer_request()
+
+            if streak < self._MAX_SYNC_TIMEOUT_STREAK:
+                logger.warning(
+                    f"OpenVINO 检测器 {self.model_name} 单次推理超时, 已更换请求, 等待下次检测。"
+                    f" timeout={self._SYNC_WAIT_TIMEOUT:.1f}s, streak={streak}/"
+                    f"{self._MAX_SYNC_TIMEOUT_STREAK}, request_active={request_active}, "
+                    f"retired_requests={retired_count}, active_jobs={active_jobs}"
+                )
+                return False
+
             message = og.app.tr(
                 "OpenVINO 检测器 {model} 推理超时, 已自动停用。重启程序后将重新尝试启用。"
             ).format(model=self.model_name)
             logger.error(
-                f"{message} timeout={self._SYNC_WAIT_TIMEOUT:.1f}s, "
+                f"{message} timeout={self._SYNC_WAIT_TIMEOUT:.1f}s, streak={streak}, "
                 f"request_active={request_active}, retired_requests={retired_count}, "
                 f"active_jobs={active_jobs}"
             )
             communicate.notification.emit(message, "OpenVINO", True, True, None, None, None)
 
             with self._state_lock:
-                self.job_id += 1
-                if self._request_has_active_jobs(self.infer_request):
-                    self._retire_request(self.infer_request, cancel=True)
-                self._force_next_submit = False
                 self._openvino_available = False
                 self._openvino_unavailable_reason = message
             return False
+        with self._state_lock:
+            self._sync_timeout_streak = 0
         return result_holder["results"]
 
     def clear_cache(self):

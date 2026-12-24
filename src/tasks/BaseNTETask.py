@@ -361,7 +361,10 @@ class BaseNTETask(
         return box
 
     def in_team(self):
+        record = getattr(self, "_record_combat_entry", None)
         if not self.is_in_team():
+            if record is not None:
+                record("team_hud_missing")
             return False, -1, 0
 
         if self.scene is not None:
@@ -378,6 +381,8 @@ class BaseNTETask(
                 exist_count += 1
 
         if exist_count == 0:
+            if record is not None:
+                record("team_slots_missing")
             self.log_warning("in_team exist_count is 0")
             return False, -1, 0
 
@@ -386,6 +391,8 @@ class BaseNTETask(
             exist_count += 1
 
         if current == -1:
+            if record is not None:
+                record("active_char_missing")
             self.log_warning("in_team not found current char")
             return False, -1, 0
 

@@ -15,10 +15,13 @@ def main(*, debug: bool = False):
 
     from src.config import config
     from src.patches.startup_patches import install_startup_patches
+    from src.patches.wgc_compat import install_wgc_compat
 
     if debug:
         config["debug"] = True
     install_startup_patches()
+    # 必须在 OK(config) 构造之前：框架在 __init__ 里就会按 capture_method 筛选后端。
+    install_wgc_compat()
 
     import ok
 

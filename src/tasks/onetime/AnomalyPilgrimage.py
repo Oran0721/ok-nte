@@ -1,5 +1,6 @@
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Callable
 from datetime import date, datetime, timedelta
 
@@ -33,7 +34,7 @@ class AnomalyPilgrimage(BaseStaminaTask, BaseCombatTask):
     SCROLL_STEP = 12
     SCROLL_SETTLE_TIME = 0.3
     MATCH_THRESHOLD = 0.7
-    REMAINING_ATTEMPTS_BOX = (0.409, 0.206, 0.700, 0.254)
+    REMAINING_ATTEMPTS_BOX = (0.409, 0.206, 0.720, 0.254)
     CHALLENGE_CONFIRM_BOX = (0.879, 0.860, 0.941, 0.953)
     TEAM_CONFIRM_BOX = (0.341, 0.883, 0.407, 0.973)
     REWARD_CLAIM_BOX = (0.438, 0.615, 0.595, 0.685)
@@ -226,7 +227,21 @@ class AnomalyPilgrimage(BaseStaminaTask, BaseCombatTask):
 
     def fight_target_once(self) -> TeamSurvivalStatus:
         """Walk to the encounter, verify combat began and let the combat helper take over."""
-        self.walk_until_combat(direction="w", raise_if_not_found=True)
+        counts = Counter()
+        previous_counts = getattr(self, "_combat_entry_counts", None)
+        self._combat_entry_counts = counts
+        outcome = "interrupted"
+        try:
+            self.walk_until_combat(direction="w", raise_if_not_found=True)
+            outcome = "entered"
+        except WaitFailedException:
+            outcome = "timeout"
+            raise
+        finally:
+            self._combat_entry_counts = previous_counts
+            summary = ", ".join(f"{stage}={count}" for stage, count in sorted(counts.items()))
+            log = self.log_warning if outcome == "timeout" else self.log_info
+            log(f"巡礼入战诊断: result={outcome}; {summary or 'no_entry_checks'}")
         return self.combat_once(wait_combat_time=60)
 
     def claim_target_reward(self) -> bool:
@@ -283,9 +298,18 @@ class AnomalyPilgrimage(BaseStaminaTask, BaseCombatTask):
             *self.REMAINING_ATTEMPTS_BOX, name="pilgrimage_remaining_attempts", hcenter=True
         )
 
+        last_text = None
+
         def find_counter():
+            nonlocal last_text
             results = self.ocr(box=box, match=None) or []
             remaining = self.parse_remaining_attempts(" ".join(result.name for result in results))
+            raw = " | ".join(result.name for result in results)
+            if raw != last_text:
+                self.log_info(f"巡礼次数诊断: 解析={remaining}, OCR={raw!r}")
+                if last_text is None:
+                    self.screenshot(f"pilgrimage_counter_{remaining}", frame=self.frame.copy(), frame_box=box.copy())
+                last_text = raw
             # A tuple keeps a valid zero truthy for wait_until.
             return (remaining,) if remaining is not None else None
 

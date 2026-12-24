@@ -71,7 +71,8 @@ class LauncherTask(BaseNTETask):
     def run(self):
         super().run()
         try:
-            self.do_run()
+            if self.do_run():
+                self.ensure_main()
         except FinishedException:
             raise
         except Exception as e:
@@ -100,12 +101,12 @@ class LauncherTask(BaseNTETask):
             self.scene.set_logged_in(False)
             self.browser_start()
             self.scene.set_game_capture_ready(True)
-            return
+            return True
         self.log_info("Launcher task started")
         dismiss_screensaver()
 
         if not self._check_admin():
-            return
+            return False
 
         game_proc = self._find_process(GAME_EXE)
         self.log_info(f"Game process check: {self._format_process(game_proc)}")
@@ -113,14 +114,15 @@ class LauncherTask(BaseNTETask):
             self.log_info("Game is already running; preparing game capture")
             self._update_launcher_path_from_game(game_proc.get("exe"))
             self._wait_for_game_and_capture(time_out=120, settle_window=False)
-            return
+            return True
 
         self.scene.set_logged_in(False)
         self._prepare_launcher()
         self._capture_launcher()
         if not self._click_start_game():
-            raise TaskDisabledException("Timed out waiting for launcher to minimize")
+            raise TaskDisabledException("Launcher timed out before game launch was confirmed")
         self._wait_for_game_and_capture()
+        return True
 
     def _prepare_launcher(self):
         launcher_proc = self._find_process(LAUNCHER_EXE)
@@ -190,8 +192,12 @@ class LauncherTask(BaseNTETask):
 
     def _click_start_game(self, time_out=120):
         self.log_info(f"Looking for launcher Start Game button for up to {time_out}s")
+        from src.tasks.launcher_probe import LauncherProbe
+
+        probe = LauncherProbe(self)
         timer = self.clock.timer(timeout=time_out)
         start_click_pending = False
+        frame = None
         while not timer.expired():
             loop_start = self.clock.now()
             if self._find_process(GAME_EXE):
@@ -211,19 +217,35 @@ class LauncherTask(BaseNTETask):
                 self.log_info("Launcher minimized after Start Game click")
                 return True
 
+            frame = None
             try:
-                button_ready, button = self._launcher_button_state()
+                frame = self.next_frame()
+                button_ready, button = self._launcher_button_state(frame)
             except AttributeError as e:
-                self.log_warning(
-                    f"Launcher frame was unavailable while checking launcher button {e}"
-                )
-                self.sleep(1)
-                continue
+                self.log_warning(f"Launcher frame unavailable: {e}")
+                button_ready, button = False, None
 
             box = self.box_of_screen(0.644, 0.214, 0.784, 0.378)
-            if btn := self.find_one(Labels.launcher_popup_close, box=box):
+            if frame is not None and (btn := self.find_one(Labels.launcher_popup_close, box=box, frame=frame)):
+                probe.missing_since = None
                 self.click(btn, after_sleep=2)
                 continue
+
+            fallback = probe.check(frame, missing=not button and not start_click_pending)
+            if fallback:
+                hwnd, candidate, other = fallback
+                if self._find_process(GAME_EXE):
+                    return True
+                _, current = self._find_process_window(LAUNCHER_EXE, require_title=True)
+                if (timer.expired() or current != hwnd or not win32gui.IsWindowVisible(hwnd)
+                        or win32gui.IsIconic(hwnd)):
+                    self.sleep(1)
+                    continue
+                if self.find_one(Labels.launcher_popup_close, box=box, frame=other):
+                    self.log_warning("备用画面存在弹窗, 暂不点击底层按钮")
+                else:
+                    button_ready, button = True, candidate
+                    self.log_info(f"使用备用截图识别到的启动器按钮: {button}")
 
             if not button:
                 if self._log_gate.allow("launcher_button_not_found", interval=10):
@@ -257,6 +279,9 @@ class LauncherTask(BaseNTETask):
                     continue
 
             self.sleep(1)
+        if self._find_process(GAME_EXE):
+            return True
+        probe.check(frame, missing=probe.missing_since is not None, final=True)
         self.log_warning(f"click start game timeout ({self._format_launcher_diagnostics()})")
         self._save_launcher_timeout_screenshot()
         return False
@@ -317,16 +342,16 @@ class LauncherTask(BaseNTETask):
         except Exception as e:
             self.log_warning(f"Failed to save launcher timeout screenshot: {e}")
 
-    def _launcher_button_state(self):
-        self.next_frame()
-        button = self._find_launcher_button()
-        is_ready = self._launcher_button_ready()
-        return is_ready, button
+    def _launcher_button_state(self, frame):
+        if frame is None:
+            return False, None
+        button = self._find_launcher_button(frame=frame)
+        return self._launcher_button_ready(frame=frame), button
 
     def _extend_timeout_for_update(self, timer, start_time):
         timer.extend(self.clock.now() - start_time)
 
-    def _find_launcher_button(self):
+    def _find_launcher_button(self, frame=None):
         to_find = [Labels.launcher_start, Labels.launcher_update]
         for feature_name in to_find:
             if box := self.find_one(
@@ -334,12 +359,15 @@ class LauncherTask(BaseNTETask):
                 horizontal_variance=0.1,
                 vertical_variance=0.1,
                 threshold=0.85,
+                frame=frame,
             ):
                 return box
 
-    def _launcher_button_ready(self):
+    def _launcher_button_ready(self, frame):
+        from ok.util.color import calculate_color_percentage
+
         box = self.box_of_screen(0.8137, 0.8678, 0.8387, 0.9022, name="launcher_button")
-        per = self.calculate_color_percentage(launcher_btn_ready_color, box)
+        per = calculate_color_percentage(frame, launcher_btn_ready_color, box)
         self.log_info_gated(f"launcher_button color {per}", interval=10, changed=True)
         return per > 0.8
 

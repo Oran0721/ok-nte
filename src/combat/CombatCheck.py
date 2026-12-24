@@ -314,6 +314,11 @@ class CombatCheck(BaseNTETask):
         logger.error("target_enemy failed, try recheck break out of combat")
         return self.reset_to_false()
 
+    def _record_combat_entry(self, stage):
+        counts = getattr(self, "_combat_entry_counts", None)
+        if counts is not None:
+            counts[stage] += 1
+
     def _try_enter_combat(self):
         from src.tasks.trigger.AutoCombatTask import AutoCombatTask
 
@@ -335,18 +340,26 @@ class CombatCheck(BaseNTETask):
 
         skip_target = not self.openvino_available(self._TARGET_MODEL)
         is_auto = self.config.get("自动目标") or not isinstance(self, AutoCombatTask)
-        has_combat_signal = is_boss() or has_lv() or has_health_bar()
+        combat_signal = (
+            "boss" if is_boss() else "level" if has_lv() else "health_bar" if has_health_bar() else None
+        )
+        self._record_combat_entry(f"signal_{combat_signal or 'none'}")
         has_target_signal = is_auto or has_target() or skip_target
 
-        if not (has_combat_signal and has_target_signal):
+        if not (combat_signal and has_target_signal):
+            if combat_signal:
+                self._record_combat_entry("target_signal_missing")
             return None
 
-        if is_boss():
+        if combat_signal == "boss":
             self.middle_click()
         elif not self.target_enemy(wait=True, lv=skip_target):
+            self._record_combat_entry("target_lock_failed")
             return False
 
+        self._record_combat_entry("load_chars_started")
         self._in_combat = self.load_chars()
+        self._record_combat_entry("load_chars_ok" if self._in_combat else "load_chars_failed")
         return self._in_combat
 
     def combat_detect(self, frame=None, target=True, lv=True, force=False):

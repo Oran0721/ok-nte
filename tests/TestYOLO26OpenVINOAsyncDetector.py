@@ -68,6 +68,7 @@ class TestYOLO26OpenVINOAsyncDetector(unittest.TestCase):
         detector.latency = 0.0
         detector.job_id = 0
         detector._force_next_submit = False
+        detector._sync_timeout_streak = 0
         detector.model_h = 896
         detector.model_w = 1536
         detector.model_ratio = detector.model_w / detector.model_h
@@ -239,19 +240,28 @@ class TestYOLO26OpenVINOAsyncDetector(unittest.TestCase):
 
     @patch("src.vision.openvino_detector.communicate")
     @patch("src.vision.openvino_detector.og.app")
-    def test_sync_timeout_disables_openvino_and_cancels_request(self, app, communicate):
+    def test_sync_timeout_disables_openvino_after_streak_and_cancels_requests(
+        self, app, communicate
+    ):
         app.tr.side_effect = lambda message: message
-        request = FakeInferRequest()
-        detector = self._detector([request])
+        requests = [
+            FakeInferRequest()
+            for _ in range(YOLO26OpenVINOAsyncDetector._MAX_SYNC_TIMEOUT_STREAK)
+        ]
+        detector = self._detector(requests.copy())
         detector._SYNC_WAIT_TIMEOUT = 0
         image = np.zeros((20, 20, 3), dtype=np.uint8)
 
-        result = detector.detect_sync(image)
+        for attempt in range(detector._MAX_SYNC_TIMEOUT_STREAK):
+            result = detector.detect_sync(image)
+            self.assertFalse(result)
+            self.assertEqual(detector._sync_timeout_streak, attempt + 1)
+            if attempt + 1 < detector._MAX_SYNC_TIMEOUT_STREAK:
+                self.assertTrue(detector._openvino_available)
 
-        self.assertFalse(result)
         self.assertFalse(detector._openvino_available)
-        self.assertTrue(request.cancelled)
-        self.assertNotIn(id(request), detector._active_request_jobs)
+        self.assertTrue(all(request.cancelled for request in requests))
+        self.assertTrue(all(id(request) not in detector._active_request_jobs for request in requests))
         self.assertFalse(detector.detect(image))
         communicate.notification.emit.assert_called_once()
         self.assertIn("target", communicate.notification.emit.call_args.args[0])
