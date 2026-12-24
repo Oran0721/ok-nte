@@ -22,7 +22,7 @@
 
 任一步出现问题立即停止，原环境已变动就从完整副本恢复到原路径，核对恢复结果并报告；不得带故障继续叠加修改。备份未完成不得动原环境，未通过验收不得交给无人值守队列。保留本规则及清单，不随上游覆盖。
 
-具体可执行步骤见项目 Skill `.dsh/skills/upstream-sync/SKILL.md`，其中包含 Fork WGC 补丁写回 `.venv` 的命令、必须核对的标记和测试要求。
+具体升级清单见项目 Skill `.dsh/skills/upstream-sync/SKILL.md`。本仓库只使用官方 `ok-script`；WGC 可用性由 `src/patches/wgc_compat.py` 在 OK 初始化前处理。`AGENTS.md` 是本地权威版本，已同步到个人 Fork；每个克隆都要在本地配置 `keep-local` 合并驱动和 `pull.ff=false`，更新上游时不得使用 `--ff-only`。
 
 ## 项目约束
 
